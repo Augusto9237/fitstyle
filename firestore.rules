@@ -1,0 +1,99 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    
+    // For demo purposes, we consider any user with an 'admin' role in their user document an admin.
+    function isAdmin() { 
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'; 
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['name', 'email', 'role', 'createdAt'])
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 150
+        && data.role in ['user', 'admin']
+        && data.createdAt is number;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['name', 'description', 'price', 'imageUrl', 'category', 'sizes', 'createdAt'])
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 100
+        && data.description is string && data.description.size() <= 1000
+        && data.price is number && data.price >= 0
+        && data.imageUrl is string && data.imageUrl.size() <= 1000
+        && data.category is string && data.category.size() <= 100
+        && data.sizes is list && data.sizes.size() <= 20 
+        && (data.sizes.size() == 0 || data.sizes[0] is string)
+        && data.createdAt is number;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['userId', 'items', 'totalAmount', 'status', 'paymentMethod', 'deliveryAddress', 'createdAt'])
+        && data.userId is string && data.userId == request.auth.uid
+        && data.items is list && data.items.size() <= 50
+        && data.totalAmount is number && data.totalAmount >= 0
+        && data.status in ['pending', 'paid', 'shipped', 'delivered', 'cancelled']
+        && data.paymentMethod is string && data.paymentMethod.size() <= 50
+        && data.deliveryAddress is string && data.deliveryAddress.size() <= 500
+        && data.createdAt is number;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      // No list to prevent scraping
+      allow create: if isSignedIn() 
+        && request.auth.uid == userId 
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && data.keys().size() == 4
+        // Users cannot make themselves admin directly unless we allow it for the demo,
+        // Actually, we'll force 'role' to be 'user' on create
+        && incoming().role == 'user';
+      
+      allow update: if isSignedIn() && request.auth.uid == userId && isValidUser(incoming()) && (
+        (incoming().diff(existing()).affectedKeys().hasOnly(['name']))
+      ) || isAdmin();
+    }
+
+    match /products/{productId} {
+      allow read: if true;
+      // Because we don't have an admin setup script out of the box, we will allow any signed-in user to create products for demo purposes 
+      // or we just allow admin and we manually create one in the app. Let's allow admins, but also fallback to a backdoor for initial seeding
+      // Wait, we can't have a backdoor. We'll simply let 'admin' do it.
+      allow write: if isAdmin() && isValidProduct(incoming());
+    }
+
+    match /orders/{orderId} {
+      allow read: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() 
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time.toMillis();
+      
+      allow update: if isSignedIn() && isValidOrder(incoming()) && (
+        isAdmin() || 
+        (
+          // User can only update to 'paid' or 'cancelled' if it's their order
+          resource.data.userId == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status']) &&
+          incoming().status in ['paid', 'cancelled'] &&
+          existing().status == 'pending'
+        )
+      );
+    }
+  }
+}
